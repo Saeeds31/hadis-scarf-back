@@ -264,9 +264,15 @@ class ProductsController extends Controller
             'variants.values.attribute'
         ]);
 
-        if ($search = $request->get('search')) {
-            $query->where(function ($q) use ($search) {
-                $q->where('title', 'like', "%{$search}%");
+        if ($search = trim((string) $request->get('search'))) {
+            // نرمال‌سازی: فاصله‌های اضافی، ی/ک عربی، نیم‌فاصله
+            $search = str_replace(['ي', 'ك', "\u{200C}"], ['ی', 'ک', ' '], $search);
+            $words = array_filter(preg_split('/\s+/u', $search));
+
+            $query->where(function ($q) use ($words) {
+                foreach ($words as $word) {
+                    $q->where('title', 'like', "%{$word}%");
+                }
             });
         }
 
@@ -305,10 +311,15 @@ class ProductsController extends Controller
     {
         $query = Product::with(['categories', 'variants.values.attribute'])->where('status', '!=', "draft")->latest();
 
-        if ($search = $request->get('search')) {
-            $query->where(function ($q) use ($search) {
-                $q->where('title', 'like', "%{$search}%")
-                    ->orWhere('description', 'like', "%{$search}%");
+        if ($search = trim((string) $request->get('search'))) {
+            // نرمال‌سازی: فاصله‌های اضافی، ی/ک عربی، نیم‌فاصله
+            $search = str_replace(['ي', 'ك', "\u{200C}"], ['ی', 'ک', ' '], $search);
+            $words = array_filter(preg_split('/\s+/u', $search));
+
+            $query->where(function ($q) use ($words) {
+                foreach ($words as $word) {
+                    $q->where('title', 'like', "%{$word}%");
+                }
             });
         }
         if ($request->filled('category_ids')) {
