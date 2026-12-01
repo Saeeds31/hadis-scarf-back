@@ -15,7 +15,7 @@ class ProductActivityLogController extends Controller
     public function index(Request $request)
     {
         $query = ProductActivityLog::query()
-            ->with(['user:id,name,email', 'product:id,title'])
+            ->with(['user:id,full_name', 'product:id,title'])
             ->latest();
 
         if ($request->filled('product_id')) {
