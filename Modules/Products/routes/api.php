@@ -1,6 +1,7 @@
 <?php
 
 use Illuminate\Support\Facades\Route;
+use Modules\Products\Http\Controllers\ProductActivityLogController;
 use Modules\Products\Http\Controllers\ProductsController;
 use Modules\Products\Http\Controllers\ProductVariantController;
 
@@ -14,6 +15,8 @@ Route::middleware(['auth:sanctum'])->prefix('v1/admin')->group(function () {
         Route::put('variants/{variant}', [ProductVariantController::class, 'update']);
         Route::delete('variants/{variant}', [ProductVariantController::class, 'destroy']);
     });
+    Route::get('products-activity-logs', [ProductActivityLogController::class, 'index']);
+    Route::get('products-activity-logs/{product}', [ProductActivityLogController::class, 'forProduct']);
 });
 Route::prefix('v1/front')->group(function () {
     Route::get('/products/search', [ProductsController::class, 'search'])->name('search');

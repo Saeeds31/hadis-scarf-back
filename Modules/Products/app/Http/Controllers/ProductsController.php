@@ -16,11 +16,13 @@ use Modules\Products\Models\ProductVariant;
 use Modules\Products\Services\ProductStockService;
 use Modules\Wishlist\Models\Wishlist;
 use App\Support\CacheService;
+use Modules\Products\Services\ProductActivityLogService;
 
 class ProductsController extends Controller
 {
     public function __construct(
         protected ProductStockService $productStockService,
+        protected ProductActivityLogService $activityLogger,
     ) {}
     // لیست محصولات
     public function index(Request $request)
@@ -54,6 +56,8 @@ class ProductsController extends Controller
             $data['video'] = $request->file('video')->store('products/videos', 'public');
         }
         $product = Product::create($data);
+        // 🆕 لاگ ثبت محصول
+        $this->activityLogger->logProductCreated($product);
         // دسته‌بندی‌ها
         if (!empty($data['categories'])) {
             $product->categories()->sync($data['categories']);
@@ -106,6 +110,8 @@ class ProductsController extends Controller
     public function update(ProductUpdateRequest $request, Product $product, NotificationService $notifications)
     {
         $data = $request->validated();
+        // 🆕 اسنپ‌شات قبل از تغییر
+        $original = $product->getOriginal();
         // main_image
         if ($request->hasFile('main_image')) {
             // حالت 2: فایل جدید اومده
@@ -142,6 +148,8 @@ class ProductsController extends Controller
             $data['video'] = null;
         }
         $product->update($data);
+        // 🆕 لاگ تغییرات محصول (بعد از update تا مقادیر جدید در دسترس باشن)
+        $this->activityLogger->logProductUpdated($product, $original);
         // دسته‌بندی‌ها
         if (!empty($data['categories'])) {
             $product->categories()->sync($data['categories']);
@@ -166,16 +174,52 @@ class ProductsController extends Controller
                 ]);
             }
         }
+        $this->handleVariantsSyncAfterUpdate($product);
+
         $notifications->create(
             "ویرایش محصول",
             "محصول {$product->title} در سیستم ویرایش شد",
             "notification_product",
             ['product' => $product->id]
         );
-        $this->productStockService->sync($product);
         return response()->json($product->load('categories', 'images', 'variants'));
     }
+    protected function handleVariantsSyncAfterUpdate(Product $product): void
+    {
+        $hasMultipleVariantsWithValues = $product->variants()
+            ->whereHas('values') // واریانت‌هایی که حداقل یک value دارن
+            ->count() > 1;
 
+        if ($hasMultipleVariantsWithValues) {
+            // حالت اول: چند واریانت واقعی (رنگ/سایز) → sync محصول از واریانت‌ها
+            $this->productStockService->sync($product);
+            return;
+        }
+
+        // ۲. حالت دوم: محصول چند واریانت واقعی نداره
+        $simpleVariant = $product->variants()
+            ->whereDoesntHave('values')
+            ->first();
+        $original = $simpleVariant;
+        if ($simpleVariant) {
+            // موجودی محصول رو به این واریانت بده
+            $simpleVariant->update([
+                'stock' => $product->stock,
+                'price'    => $product->price ?? 0,
+            ]);
+            $this->productStockService->sync($product);
+            $this->activityLogger->logVariantUpdated($simpleVariant, $original);
+
+            return;
+        }
+
+        // ۳. حالت سوم: چنین واریانتی نداره → یکی بساز
+        $product->variants()->create([
+            'sku'      => $product->sku,
+            'price'    => $product->price ?? 0,
+            'stock'    => $product->stock ?? 0,
+        ]);
+    }
     // حذف محصول
     public function destroy(Product $product, NotificationService $notifications)
     {
@@ -204,9 +248,12 @@ class ProductsController extends Controller
             ['product' => $product->id]
         );
         foreach ($product->variants as $variant) {
+            $this->activityLogger->logVariantDeleted($variant);
             $variant->values()->detach(); // unlink attribute values
             $variant->delete();
         }
+        // 🆕 لاگ حذف محصول
+        $this->activityLogger->logProductDeleted($product);
         $product->delete();
         return response()->json(['message' => 'Product deleted successfully']);
     }

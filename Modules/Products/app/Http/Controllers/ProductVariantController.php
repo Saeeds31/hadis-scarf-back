@@ -10,12 +10,14 @@ use Modules\Products\Http\Requests\ProductVariantStoreRequest;
 use Modules\Products\Http\Requests\ProductVariantUpdateRequest;
 use Modules\Products\Models\Product;
 use Modules\Products\Models\ProductVariant;
+use Modules\Products\Services\ProductActivityLogService;
 use Modules\Products\Services\ProductStockService;
 
 class ProductVariantController extends Controller
 {
     public function __construct(
         protected ProductStockService $productStockService,
+        protected ProductActivityLogService $activityLogger,
     ) {}
     // لیست واریانت‌های یک محصول
     public function index($id)
@@ -124,6 +126,17 @@ class ProductVariantController extends Controller
             ->pluck('id')
             ->filter()
             ->toArray();
+
+        // 🆕 لاگ حذف تنوع‌هایی که در فرم ارسال نشده‌اند (قبل از حذف)
+        $variantsToDelete = $product->variants()
+            ->whereNotIn('id', $sentVariantIds)
+            ->with('values.attribute')
+            ->get();
+
+        foreach ($variantsToDelete as $deletedVariant) {
+            $this->activityLogger->logVariantDeleted($deletedVariant);
+        }
+
         // حذف واریانت‌هایی که در فرم ارسال نشده‌اند
         $product->variants()
             ->whereNotIn('id', $sentVariantIds)
@@ -136,13 +149,15 @@ class ProductVariantController extends Controller
                 $variant = ProductVariant::where('product_id', $product->id)
                     ->where('id', $variantData['id'])
                     ->firstOrFail();
-
+                // 🆕 اسنپ‌شات قبل از تغییر
+                $original = $variant->getOriginal();
                 $variant->update([
                     'sku'   => $variantData['sku'] ?? null,
                     'admin_note'   => $variantData['admin_note'] ?? null,
                     'price' => $variantData['price'],
                     'stock' => $variantData['stock'] ?? 0,
                 ]);
+                $this->activityLogger->logVariantUpdated($variant, $original);
             } else {
                 // واریانت جدید -> ایجاد
                 $variant = $product->variants()->create([
@@ -151,14 +166,16 @@ class ProductVariantController extends Controller
                     'price' => $variantData['price'],
                     'stock' => $variantData['stock'] ?? 0,
                 ]);
+                // 🆕 لاگ ثبت تنوع جدید
+                $this->activityLogger->logVariantCreated($variant);
             }
 
             $variant->values()->sync($variantData['values']);
             $variants[] = $variant->load('values');
         }
         $notifications->create(
-            "حذف محصول",
-            "محصول {$product->title} از سیستم حذف شد",
+            "ویرایش تنوع محصول",
+            "تنوع‌های محصول {$product->title} در سیستم ویرایش شدند",
             "notification_product",
             ['product' => $product->id]
         );
