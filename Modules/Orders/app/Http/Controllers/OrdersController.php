@@ -7,6 +7,7 @@ use App\Services\SmsService;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use Modules\Addresses\Models\Address;
 use Modules\Cart\Models\Cart;
@@ -283,52 +284,203 @@ class OrdersController extends Controller
     public function changeStatus(Request $request, Order $order)
     {
         $data = $request->validate([
-            'status'         => 'required|in:pending,paid,shipped,completed,canceled,returned,reserved,failed',
+            'status' => 'required|in:pending,paid,completed,canceled,returned,reserved,failed',
         ]);
 
-        // بررسی تغییر وضعیت به مواردی که نیاز به عملیات خاص دارن
-        if (isset($data['status'])) {
-            // مثال: اگر سفارش لغو شد،و از قبل پرداختی داشت موجودی کیف پول یا محصولات برگشت داده شود
-            if ($order->status == 'paid' && $data['status'] === 'canceled') {
-                // برگشت مبلغ به کیف پول
-                if ($order->payment_status === 'paid') {
-                    $order->user->wallet()->increment('balance', $order->total);
-                    $order->user->wallet->transactions()->create([
-                        'type' => 'credit',
-                        'amount' => $order->total,
-                        'description' => "Refund for canceled order #{$order->id}",
-                    ]);
+        $newStatus = $data['status'];
+        $oldStatus = $order->status;
+
+        return DB::transaction(function () use ($order, $newStatus, $oldStatus) {
+
+            // ================================================================
+            // 0) بارگذاری فرزندان
+            // ================================================================
+            $order->load(['items.variant']);
+
+            // ================================================================
+            // 1) تغییر وضعیت به paid → فقط سفارش والد پرداخت می‌شود
+            // ================================================================
+            if (
+                $newStatus === 'paid'
+                && $oldStatus !== 'paid'
+                && $order->payment_status !== 'paid'
+            ) {
+                $user = $order->user;
+
+                if (!$user) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'کاربر سفارش یافت نشد',
+                    ], 422);
                 }
 
-                // برگشت موجودی محصولات
-                foreach ($order->items as $item) {
-                    $variant = $item->variant;
-                    if ($variant) {
-                        $variant->increment('stock', $item->quantity);
-                        $this->productStockService->sync($variant->product);
+                // ★ بررسی موجودی محصولات (قبل از هر تغییری)
+                $variantsToDeduct = [];
+                $stockErrors = [];
+
+                // اگر یک واریانت در چند آیتم تکرار شده باشد، تعدادها جمع می‌شوند
+                foreach ($order->items->groupBy('variant_id') as $variantId => $items) {
+                    $needed = (int) $items->sum('quantity');
+
+                    // قفل ردیف برای جلوگیری از رقابت همزمان
+                    $variant = $items->first()->variant()->lockForUpdate()->first();
+
+                    if (!$variant) {
+                        $stockErrors[] = "یکی از محصولات سفارش (تنوع #{$variantId}) یافت نشد";
+                        continue;
                     }
+
+                    if ($variant->stock < $needed) {
+                        $name = $variant->product?->name ?? "تنوع #{$variant->id}";
+                        $stockErrors[] = "«{$name}» موجودی کافی ندارد (موجودی: {$variant->stock} - درخواستی: {$needed})";
+                        continue;
+                    }
+
+                    $variantsToDeduct[] = ['variant' => $variant, 'quantity' => $needed];
+                }
+
+                if (!empty($stockErrors)) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'تایید سفارش ممکن نیست: ' . implode(' | ', $stockErrors),
+                        'errors'  => $stockErrors,
+                    ], 422);
+                }
+
+                // ایجاد کیف پول در صورت نبود
+                if (empty($user->wallet)) {
+                    Wallet::create([
+                        'user_id' => $user->id,
+                        'balance' => 0,
+                    ]);
+                    $user->load('wallet');
+                }
+
+                $totalAmount = $order->total;
+
+                if ($user->wallet->balance < $totalAmount) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'موجودی کیف پول کاربر کافی نیست. موجودی فعلی: '
+                            . number_format($user->wallet->balance)
+                            . ' - مبلغ سفارش: '
+                            . number_format($totalAmount),
+                    ], 422);
+                }
+
+                // کسر از کیف پول
+                $user->wallet->decrement('balance', $totalAmount);
+                $user->wallet->refresh();
+
+                $user->wallet->transactions()->create([
+                    'type' => 'debit',
+                    'order_id' => $order->id,
+                    'amount' => $totalAmount,
+                    'description' => "پرداخت سفارش #{$order->id} توسط ادمین",
+                    'gateway_transaction_id' => null,
+                    'balance_after' => $user->wallet->balance,
+                ]);
+
+                // ★ کسر موجودی محصولات
+                foreach ($variantsToDeduct as $row) {
+                    $row['variant']->decrement('stock', $row['quantity']);
+                    $this->productStockService->sync($row['variant']->product);
+                }
+
+                $order->payment_status = 'paid';
+                $order->payment_method = 'wallet';
+                $order->wallet_payment = $totalAmount;
+            }
+            // ================================================================
+            // 2) تغییر وضعیت به canceled/failed/returned → لغو  paid
+            // ================================================================
+            if (
+                in_array($newStatus, ['failed', 'canceled', 'returned'])
+                && $order->payment_status === 'paid'
+            ) {
+                $user = $order->user;
+
+                if ($user) {
+                    if (empty($user->wallet)) {
+                        Wallet::create([
+                            'user_id' => $user->id,
+                            'balance' => 0,
+                        ]);
+                        $user->load('wallet');
+                    }
+                    // محاسبه مبلغ برگشتی
+                    $refundAmount = $order->sum('total');
+
+                    if ($refundAmount > 0) {
+                        $user->wallet->increment('balance', $refundAmount);
+                        $user->wallet->refresh();
+
+                        $user->wallet->transactions()->create([
+                            'type' => 'credit',
+                            'order_id' => $order->id,
+                            'amount' => $refundAmount,
+                            'description' => "بازگشت مبلغ سفارش #{$order->id} و فرزندان پرداخت‌شده آن بابت تغییر وضعیت به {$newStatus}",
+                            'gateway_transaction_id' => null,
+                            'balance_after' => $user->wallet->balance,
+                        ]);
+                    }
+
+                    // برگشت موجودی محصولات + آپدیت payment_status
+                    foreach ($order->items as $item) {
+                        $variant = $item->variant;
+                        if ($variant) {
+                            $variant->increment('stock', $item->quantity);
+                            $this->productStockService->sync($variant->product);
+                        }
+                    }
+                    $order->payment_status = 'failed';
+                    $order->save();
                 }
             }
-        }
 
-        // بروزرسانی وضعیت و وضعیت پرداخت
-        if (isset($data['status'])) {
-            $order->status = $data['status'];
-        }
+            // ================================================================
+            // 3) به‌روزرسانی وضعیت سفارش والد
+            // ================================================================
+            $order->status = $newStatus;
+            $order->save();
 
 
-        $order->save();
-        $this->notifications->create(
-            "تغییر وضعیت",
-            " یک سفارش در سیستم تغییر وضعیت پیدا کرد",
-            "notification_order",
-            ['order' => $order->id]
-        );
-        $this->smsService->sendToKavenegar('change-order-status', $order->user->mobile, $order->id, ['token20' => $order->user->getDisplayName($order->address->receiver_name), 'token10' => $order->status_label]);
-        return response()->json([
-            'message' => 'وضعیت سفارش با موفقیت تغییر کرد',
-            'order'   => $order->load(['items', 'user', 'address', 'shipping'])
-        ]);
+            // ================================================================
+            // 4) نوتیفیکیشن
+            // ================================================================
+            $this->notifications->create(
+                "تغییر وضعیت",
+                "یک سفارش در سیستم تغییر وضعیت پیدا کرد",
+                "notification_order",
+                ['order' => $order->id]
+            );
+
+            // ================================================================
+            // 6) پیامک
+            // ================================================================
+            try {
+                if ($order->user && $order->user->mobile) {
+                    $this->smsService->sendToKavenegar(
+                        'change-order-status',
+                        $order->user->mobile,
+                        $order->id,
+                        [
+                            'token20' => $order->user->getDisplayName($order->address?->receiver_name),
+                            'token10' => $order->status_label,
+                        ]
+                    );
+                }
+            } catch (\Throwable $e) {
+                Log::warning('SMS send failed for order #' . $order->id, [
+                    'error' => $e->getMessage(),
+                ]);
+            }
+
+            return response()->json([
+                'message' => 'وضعیت سفارش با موفقیت تغییر کرد',
+                'order' => $order->load(['items', 'user', 'address', 'shipping'])
+            ]);
+        });
     }
     public function todaysOrders()
     {
