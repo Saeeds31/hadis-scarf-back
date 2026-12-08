@@ -4,6 +4,7 @@ namespace Modules\Products\Http\Controllers;
 
 use App\Http\Controllers\Controller;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Modules\Notifications\Services\NotificationService;
 use Modules\Orders\Models\OrderItem;
 use Modules\Products\Http\Requests\ProductVariantStoreRequest;
@@ -113,73 +114,140 @@ class ProductVariantController extends Controller
     public function updateAll(Request $request, Product $product, NotificationService $notifications)
     {
         $data = $request->validate([
-            'variants' => 'required|array',
+            'variants' => 'nullable|array',
             'variants.*.id' => 'nullable|exists:product_variants,id',
             'variants.*.sku' => 'nullable|string|max:255',
-            'variants.*.admin_note' => 'nullable|string|min:3',
-            'variants.*.price' => 'required|numeric',
+            'variants.*.price' => 'exclude_if:variants,[]|required|numeric',
             'variants.*.stock' => 'nullable|integer',
-            'variants.*.values' => 'required|array',
+            'variants.*.admin_note' => 'nullable|string|min:3',
+            'variants.*.values' => 'exclude_if:variants,[]|required|array',
             'variants.*.values.*' => 'exists:attribute_values,id',
         ]);
-        $sentVariantIds = collect($data['variants'])
-            ->pluck('id')
-            ->filter()
-            ->toArray();
+        return DB::transaction(function () use ($data, $product, $notifications) {
+            // ============================================================
+            // ۰. اگه variants خالی ارسال شد: حذف همه تنوع‌ها + ساخت تنوع فیک
+            // ============================================================
+            if (empty($data['variants'])) {
+                // حذف همه واریانت‌ها (با چک سفارش)
+                foreach ($product->variants()->get() as $variant) {
+                    $this->safeDeleteVariant($variant);
+                }
 
-        // 🆕 لاگ حذف تنوع‌هایی که در فرم ارسال نشده‌اند (قبل از حذف)
-        $variantsToDelete = $product->variants()
-            ->whereNotIn('id', $sentVariantIds)
-            ->with('values.attribute')
-            ->get();
-
-        foreach ($variantsToDelete as $deletedVariant) {
-            $this->activityLogger->logVariantDeleted($deletedVariant);
-        }
-
-        // حذف واریانت‌هایی که در فرم ارسال نشده‌اند
-        $product->variants()
-            ->whereNotIn('id', $sentVariantIds)
-            ->delete();
-
-        $variants = [];
-        foreach ($data['variants'] as $variantData) {
-            if (!empty($variantData['id'])) {
-                // واریانت قدیمی -> آپدیت
-                $variant = ProductVariant::where('product_id', $product->id)
-                    ->where('id', $variantData['id'])
-                    ->firstOrFail();
-                // 🆕 اسنپ‌شات قبل از تغییر
-                $original = $variant->getOriginal();
-                $variant->update([
-                    'sku'   => $variantData['sku'] ?? null,
-                    'admin_note'   => $variantData['admin_note'] ?? null,
-                    'price' => $variantData['price'],
-                    'stock' => $variantData['stock'] ?? 0,
+                // ساخت تنوع فیک جدید
+                $fakeVariant = $product->variants()->create([
+                    'price'    => $product->price,
+                    'admin_note'   =>  null,
+                    'stock'    => $product->stock ?? 0,
+                    'sku'      => $product->sku,
                 ]);
-                $this->activityLogger->logVariantUpdated($variant, $original);
-            } else {
-                // واریانت جدید -> ایجاد
-                $variant = $product->variants()->create([
-                    'sku'   => $variantData['sku'] ?? null,
-                    'admin_note'   => $variantData['admin_note'] ?? null,
-                    'price' => $variantData['price'],
-                    'stock' => $variantData['stock'] ?? 0,
-                ]);
-                // 🆕 لاگ ثبت تنوع جدید
-                $this->activityLogger->logVariantCreated($variant);
+
+                $this->productStockService->sync($product);
+
+                $notifications->create(
+                    "ویرایش تنوع‌های محصول",
+                    "تنوع‌های محصول {$product->title} ویرایش شد",
+                    "notification_product",
+                    ['product' => $product->id]
+                );
+
+                return response()->json([$fakeVariant->load('values')]);
+            }
+            // ============================================================
+            // ۱. حذف واریانت پیش‌فرض فیک  values خالی
+            // ============================================================
+            $fakeVariants = $product->variants()
+                ->whereDoesntHave('values')
+                ->get();
+
+            // فقط اگه دقیقاً یکی بود، به عنوان fake حذفش کن
+            if ($fakeVariants->count() === 1) {
+                $this->safeDeleteVariant($fakeVariants->first());
             }
 
-            $variant->values()->sync($variantData['values']);
-            $variants[] = $variant->load('values');
+            // ============================================================
+            // ۲. حذف واریانت‌های  که توی درخواست نیومدن
+            // ============================================================
+            $sentVariantIds = collect($data['variants'])
+                ->pluck('id')
+                ->filter()
+                ->toArray();
+
+            $variantsToDelete = $product->variants()
+                ->whereHas('values')  // فقط واریانت‌هایی که values دارند
+                ->whereNotIn('id', $sentVariantIds)
+                ->get();
+
+            foreach ($variantsToDelete as $variantToDelete) {
+                $this->activityLogger->logVariantDeleted($variantToDelete);
+                $this->safeDeleteVariant($variantToDelete);
+            }
+
+            // ============================================================
+            // ۳. آپدیت/ایجاد واریانت‌های ارسال‌شده 
+            // ============================================================
+            $variants = [];
+
+            foreach ($data['variants'] as $variantData) {
+                if (!empty($variantData['id'])) {
+                    // واریانت قدیمی -> آپدیت
+                    $variant = ProductVariant::where('product_id', $product->id)
+                        ->where('id', $variantData['id'])
+                        ->firstOrFail();
+                    // 🆕 اسنپ‌شات قبل از تغییر
+                    $original = $variant->getOriginal();
+                    $variant->update([
+                        'sku'   => $variantData['sku'] ?? null,
+                        'admin_note'   => $variantData['admin_note'] ?? null,
+                        'price' => $variantData['price'],
+                        'stock' => $variantData['stock'] ?? 0,
+                    ]);
+                    $this->activityLogger->logVariantUpdated($variant, $original);
+                } else {
+                    // واریانت جدید -> ایجاد
+                    $variant = $product->variants()->create([
+                        'sku'   => $variantData['sku'] ?? null,
+                        'admin_note'   => $variantData['admin_note'] ?? null,
+                        'price' => $variantData['price'],
+                        'stock' => $variantData['stock'] ?? 0,
+                    ]);
+                    // 🆕 لاگ ثبت تنوع جدید
+                    $this->activityLogger->logVariantCreated($variant);
+                }
+
+                $variant->values()->sync($variantData['values']);
+                $variants[] = $variant->load('values');
+            }
+
+            // ============================================================
+            // ۴. sync نهایی موجودی محصول
+            // ============================================================
+            $this->productStockService->sync($product);
+
+
+            $notifications->create(
+                "ویرایش تنوع‌های محصول",
+                "تنوع‌های محصول {$product->title} ویرایش شد",
+                "notification_product",
+                ['product' => $product->id]
+            );
+
+            return response()->json($variants);
+        });
+    }
+    protected function safeDeleteVariant(ProductVariant $variant): void
+    {
+        $usageCount = OrderItem::where('product_variant_id', $variant->id)->count();
+
+        if ($usageCount > 0) {
+            throw new \Exception(
+                "تنوع با شناسه {$variant->id} (SKU: {$variant->sku}) در {$usageCount} سفارش استفاده شده و قابل حذف نیست."
+            );
         }
-        $notifications->create(
-            "ویرایش تنوع محصول",
-            "تنوع‌های محصول {$product->title} در سیستم ویرایش شدند",
-            "notification_product",
-            ['product' => $product->id]
-        );
-        $this->productStockService->sync($product);
-        return response()->json($variants);
+
+        // حذف pivot values
+        $variant->values()->detach();
+
+        // حذف خود واریانت
+        $variant->delete();
     }
 }
