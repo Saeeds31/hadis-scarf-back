@@ -311,11 +311,13 @@ class CardTransferController extends Controller
             'description' => 'nullable|string|max:500',
         ]);
 
-        $receipt = CardTransferReceipt::with('order')
-            ->where('status', 'pending')
-            ->findOrFail($receiptId);
 
-        return DB::transaction(function () use ($receipt, $request, $admin) {
+        return DB::transaction(function () use ($receiptId, $request, $admin) {
+            $receipt = CardTransferReceipt::with('order')->lockForUpdate()->findOrFail($receiptId);
+
+            if ($receipt->status === $request->status) {
+                return response()->json(['success' => false, 'message' => 'وضعیت رسید تغییر نکرده است'], 422);
+            }
             // در صورت رد، موجودی را برگردان
             $user = $receipt->order->user;
             if ($request->status === 'rejected') {

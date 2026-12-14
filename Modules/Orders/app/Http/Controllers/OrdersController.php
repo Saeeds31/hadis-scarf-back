@@ -291,7 +291,12 @@ class OrdersController extends Controller
         $oldStatus = $order->status;
 
         return DB::transaction(function () use ($order, $newStatus, $oldStatus) {
-
+            if ($order->payment_status === 'pending') {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'این سفارش در انتظار پرداخت است و قابل تغییر وضعیت نیست',
+                ], 422);
+            }
             // ================================================================
             // 0) بارگذاری فرزندان
             // ================================================================
@@ -319,7 +324,7 @@ class OrdersController extends Controller
                 $stockErrors = [];
 
                 // اگر یک واریانت در چند آیتم تکرار شده باشد، تعدادها جمع می‌شوند
-                foreach ($order->items->groupBy('variant_id') as $variantId => $items) {
+                foreach ($order->items->groupBy('product_variant_id') as $variantId => $items) {
                     $needed = (int) $items->sum('quantity');
 
                     // قفل ردیف برای جلوگیری از رقابت همزمان
@@ -331,7 +336,7 @@ class OrdersController extends Controller
                     }
 
                     if ($variant->stock < $needed) {
-                        $name = $variant->product?->name ?? "تنوع #{$variant->id}";
+                        $name = $variant->product?->title ?? "تنوع #{$variant->id}";
                         $stockErrors[] = "«{$name}» موجودی کافی ندارد (موجودی: {$variant->stock} - درخواستی: {$needed})";
                         continue;
                     }
