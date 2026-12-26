@@ -100,6 +100,7 @@ class CardTransferController extends Controller
             'address_id' => 'required|exists:addresses,id',
             'shipping_id' => 'required|exists:shippings,id',
             'coupon_code' => 'nullable|string',
+            'source' => 'nullable|in:google,torob,instagram,emalls,snapp,direct,referral,other',
         ]);
 
         // دریافت آدرس
@@ -209,6 +210,7 @@ class CardTransferController extends Controller
                 'subtotal' => $subtotal,
                 'discount_amount' => $discountAmount,
                 'shipping_cost' => $shippingCost,
+                'source' => $request->source ?? 'direct',
                 'total' => $total,
                 'payment_method' => 'card_transfer',
                 'payment_status' => 'pending',

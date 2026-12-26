@@ -29,6 +29,7 @@ class Order extends Model
         'club_volume_discount',
         'discount_amount',
         'shipping_cost',
+        'source',
         'total',
         'payment_method',
         'payment_status',
@@ -59,6 +60,20 @@ class Order extends Model
             'failed' => 'ناموفق',
         ];
         return $statuses[$this->status] ?? $this->status;
+    }
+    public function getSourceLabelAttribute()
+    {
+        return match ($this->source) {
+            'google'    => 'گوگل',
+            'torob'     => 'ترب',
+            'instagram' => 'اینستاگرام',
+            'emalls'    => 'ایمالز',
+            'snapp'     => 'اسنپ',
+            'direct'    => 'ورود مستقیم',
+            'referral'  => 'ارجاع از سایت دیگر',
+            'other'     => 'سایر',
+            default     => 'نامشخص',
+        };
     }
     public function user()
     {

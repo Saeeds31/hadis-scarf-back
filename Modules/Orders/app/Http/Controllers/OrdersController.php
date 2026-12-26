@@ -756,6 +756,7 @@ class OrdersController extends Controller
             'payment_method' => 'required|in:wallet,online',
             'gateway' => 'required_if:payment_method,online|string',
             'coupon_code' => 'nullable|string',
+            'source' => 'nullable|in:google,torob,instagram,emalls,snapp,direct,referral,other',
         ]);
 
         // 2. دریافت آدرس
@@ -889,6 +890,7 @@ class OrdersController extends Controller
                 'address_id' => $address->id,
                 'shipping_id' => $shippingMethod->id,
                 'subtotal' => $subtotal,
+                'source' => $request->source ?? 'direct',
                 'discount_amount' => $discountAmount,
                 'shipping_cost' => $shippingCost,
                 'total' => $total,
