@@ -29,6 +29,7 @@ class Order extends Model
         'club_volume_discount',
         'discount_amount',
         'shipping_cost',
+        'packaging_cost',
         'source',
         'total',
         'payment_method',

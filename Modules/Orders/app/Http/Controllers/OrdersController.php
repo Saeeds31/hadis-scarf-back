@@ -23,6 +23,7 @@ use Modules\Payment\Services\PaymentCompletionService;
 use Modules\Payment\Services\PaymentService;
 use Modules\Products\Models\ProductVariant;
 use Modules\Products\Services\ProductStockService;
+use Modules\Settings\Models\Setting;
 use Modules\Shipping\Models\Shipping;
 use Modules\Shipping\Services\ShippingService;
 use Modules\Users\Models\User;
@@ -809,9 +810,10 @@ class OrdersController extends Controller
             $address->city_id,
             $subtotal
         );
+        $packaging_cost = Setting::where('key', 'packaging_cost')->first()?->value ?? 0;
 
         // 7. محاسبه مبلغ نهایی
-        $total = $subtotal - $discountAmount + $shippingCost;
+        $total = $subtotal - $discountAmount + $shippingCost + $packaging_cost;
         $club_volume_discount = $this->clubService->calculateVolumeDiscount($cartItems, $total);
         $total = $total - $club_volume_discount['discount_amount'];
 
@@ -847,7 +849,8 @@ class OrdersController extends Controller
             $coupon,
             $shippingMethod,
             $address,
-            $club_volume_discount
+            $club_volume_discount,
+            $packaging_cost
         ) {
             // ================================================================
             // مرحله 1: قفل کردن و بررسی موجودی همه تنوع‌ها
@@ -883,13 +886,13 @@ class OrdersController extends Controller
             // ================================================================
             // مرحله 2: ایجاد سفارش
             // ================================================================
-
             $order = Order::create([
                 'user_id' => $user->id,
                 'club_volume_discount' => $club_volume_discount['discount_amount'],
                 'address_id' => $address->id,
                 'shipping_id' => $shippingMethod->id,
                 'subtotal' => $subtotal,
+                'packaging_cost' => $packaging_cost,
                 'source' => $request->source ?? 'direct',
                 'discount_amount' => $discountAmount,
                 'shipping_cost' => $shippingCost,
@@ -1120,13 +1123,14 @@ class OrdersController extends Controller
         // --------------------------------------------------------
         $payable_before_discount_volume = max(0, $subtotal - $productDiscount - $couponDiscount + $shippingCost);
 
+        $packaging_cost = Setting::where('key', 'packaging_cost')->first()?->value ?? 0;
         $club_volume_discount = $this->clubService->calculateVolumeDiscount($cartItems, $payable_before_discount_volume);
-        $payable = max(0, $subtotal - $productDiscount - $couponDiscount + $shippingCost - $club_volume_discount['discount_amount']);
-
+        $payable = max(0, $subtotal + $packaging_cost - $productDiscount - $couponDiscount + $shippingCost - $club_volume_discount['discount_amount']);
         return response()->json([
             'success' => true,
 
             'summary' => [
+                'packaging_cost'          => (int)$packaging_cost,
                 'subtotal'          => (int)$subtotal,
                 'club_volume_discount'          => (int)$club_volume_discount['discount_amount'],
                 'product_discount'  => (int)$productDiscount,

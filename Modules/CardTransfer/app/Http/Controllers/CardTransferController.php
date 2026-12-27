@@ -16,6 +16,7 @@ use Modules\Products\Services\ProductStockService;
 use Modules\Wallet\Services\WalletService;
 use Modules\Coupons\Services\CouponService;
 use Modules\Products\Models\ProductVariant;
+use Modules\Settings\Models\Setting;
 use Modules\Shipping\Models\Shipping;
 use Modules\Shipping\Services\ShippingService;
 
@@ -153,9 +154,9 @@ class CardTransferController extends Controller
             $address->city_id,
             $subtotal
         );
-
+        $packaging_cost = Setting::where('key', 'packaging_cost')->first()?->value ?? 0;
         // محاسبه مبلغ نهایی
-        $total = $subtotal - $discountAmount + $shippingCost;
+        $total = $subtotal - $discountAmount + $shippingCost + $packaging_cost;
         $club_volume_discount = $this->clubService->calculateVolumeDiscount($cartItems, $total);
         $total = $total - $club_volume_discount['discount_amount'];
 
@@ -174,7 +175,8 @@ class CardTransferController extends Controller
             $coupon,
             $shippingMethod,
             $address,
-            $club_volume_discount
+            $club_volume_discount,
+            $packaging_cost
         ) {
             // گرفتن ID همه تنوع‌ها
             $variantIds = $cartItems->pluck('variant.id')->unique()->toArray();
@@ -200,7 +202,6 @@ class CardTransferController extends Controller
                     );
                 }
             }
-
             // ایجاد سفارش با وضعیت کارت به کارت
             $order = Order::create([
                 'user_id' => $user->id,
@@ -208,6 +209,7 @@ class CardTransferController extends Controller
                 'address_id' => $address->id,
                 'shipping_id' => $shippingMethod->id,
                 'subtotal' => $subtotal,
+                'packaging_cost' => $packaging_cost,
                 'discount_amount' => $discountAmount,
                 'shipping_cost' => $shippingCost,
                 'source' => $request->source ?? 'direct',
